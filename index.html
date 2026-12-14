@@ -10,8 +10,12 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="SSK POS">
 <link rel="manifest" href="./manifest.json">
-<link rel="icon" type="image/png" sizes="64x64" href="./favicon-64.png">
-<link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png">
+<link rel="apple-touch-icon" sizes="192x192" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" sizes="512x512" href="./icons/icon-512.png">
 <title>SSK-POS Mobile V9</title>
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
@@ -109,9 +113,14 @@
   .conn.off .dot{background:#ef4444}
   .pair-code{font-size:2rem;letter-spacing:10px;font-weight:900;color:var(--gold);text-align:center;padding:6px 0}
   .debug-pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:.62rem;line-height:1.5;color:#cbd5e1;background:#0b0d13;border:1px solid var(--border);border-radius:8px;padding:10px;max-height:54vh;overflow:auto}
+  .pwa-update-banner{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:9999;background:linear-gradient(135deg,#ff7700,#d95f00);color:#fff;font-weight:900;text-align:center;padding:12px 14px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:.86rem;cursor:pointer;border:2px solid var(--gold)}
+  .pwa-install-btn{position:fixed;right:10px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:9500;background:linear-gradient(135deg,#10b981,#059669);color:#fff;border:2px solid #6ee7b7;border-radius:22px;padding:10px 14px;font-weight:900;font-size:.78rem;box-shadow:0 6px 18px rgba(0,0,0,.4);cursor:pointer}
+  .pwa-footer{text-align:center;color:var(--muted);font-size:.64rem;padding:12px 4px 4px;letter-spacing:.3px}
 </style>
 </head>
 <body>
+
+<div id="pwa-update-banner" class="pwa-update-banner hidden" role="button" tabindex="0" aria-live="polite">Nouvelle version disponible - Mettre à jour</div>
 
 <div class="splash" id="splash">
   <div class="ico">📱</div>
@@ -304,6 +313,10 @@
   </div>
 </div>
 
+<footer class="pwa-footer" id="pwa-footer">
+  <span>SSK-POS Mobile</span> • <span id="pwa-footer-version">Version 8.2.2</span>
+</footer>
+
 <!-- ============ MODALS ============ -->
 <div class="modal-bg" id="modal-sync">
   <div class="modal">
@@ -459,7 +472,8 @@
 'use strict';
 
 const PINNED_ORIGIN = 'https://scavatore16.github.io/SSK-POS-PWA/';
-const PWA_VERSION = '8.1.9';           // identique à version-pc.json et au cache Sw.js
+const VERSION = '8.2.2';               // version affichée (footer / PWA)
+const PWA_VERSION = '8.2.2';           // identique à version-pc.json et au cache Sw.js
 const LIVE_FILE = 'SSK-POS-LIVE.json';
 const ACHATS_FILE = 'SSK-ACHATS-MOBILE.json';
 const CREDIT_FILE = 'SSK-CREDIT-MOBILE.json';
@@ -2694,28 +2708,10 @@ function appInfo(){
 }
 
 function registerServiceWorker(){
-  if (!('serviceWorker' in navigator)) return;
-  if (!/^https?:$/.test(location.protocol)) return;
-  navigator.serviceWorker.register('./sw.js').then((reg) => {
-    log('SYNC', 'Service Worker enregistré (offline)');
-    // Nouvelle version détectée : on active immédiatement puis on recharge
-    // une seule fois (garde session pour éviter une boucle de rechargement).
-    reg.addEventListener('updatefound', () => {
-      const nw = reg.installing;
-      if (!nw) return;
-      nw.addEventListener('statechange', () => {
-        if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-          log('SYNC', 'Nouvelle version PWA installée — rechargement');
-          if (!sessionStorage.getItem('ssk_sw_reloaded')) {
-            sessionStorage.setItem('ssk_sw_reloaded', '1');
-            location.reload();
-          }
-        }
-      });
-    });
-    // Vérifie une mise à jour à chaque démarrage.
-    reg.update().catch(() => {});
-  }).catch(e => log('ERREUR', 'Service Worker: ' + (e && e.message || e)));
+  // V8.2.2 : l'enregistrement, la bannière « Nouvelle version disponible »,
+  // la vérification périodique et le rechargement contrôlé sont gérés par le
+  // script PWA isolé en fin de <body>. Aucun rechargement automatique ici.
+  return;
 }
 
 /* Force le téléchargement de la dernière version : supprime le Service Worker
@@ -2797,6 +2793,194 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (syncDirHandle && !document.hidden) loadPairingFile().catch(() => {});
   }, 3000);
 });
+</script>
+
+<script>
+/* ==========================================================
+   SSK-POS — PWA v8.2.2 : installation, mises à jour, version.
+   Script isolé : ne touche ni à l'état métier ni au stockage.
+   ========================================================== */
+(function () {
+  'use strict';
+
+  var BANNER_ID = 'pwa-update-banner';
+  var INSTALL_ID = 'pwa-install-btn';
+  var deferredPrompt = null;
+  var swRegistration = null;
+  var hadController = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+  var userRequestedUpdate = false;
+  var reloading = false;
+
+  function byId(id) { return document.getElementById(id); }
+
+  function isStandalone() {
+    try {
+      return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+             window.navigator.standalone === true;
+    } catch (e) { return false; }
+  }
+
+  function logSafe(msg) {
+    try {
+      if (typeof log === 'function') log('SYNC', msg);
+      else console.log('[PWA]', msg);
+    } catch (e) {}
+  }
+
+  function showBanner() {
+    var b = byId(BANNER_ID);
+    if (b) b.classList.remove('hidden');
+  }
+  function hideBanner() {
+    var b = byId(BANNER_ID);
+    if (b) b.classList.add('hidden');
+  }
+
+  function safeReload() {
+    if (reloading) return;
+    reloading = true;
+    try {
+      var last = Number(sessionStorage.getItem('ssk_pwa_reload_at') || 0);
+      if (last && (Date.now() - last) < 5000) return; // anti-boucle
+      sessionStorage.setItem('ssk_pwa_reload_at', String(Date.now()));
+    } catch (e) {}
+    location.reload();
+  }
+
+  function requestUpdate() {
+    userRequestedUpdate = true;
+    var reg = swRegistration;
+    if (reg && reg.waiting) {
+      hideBanner();
+      reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      return;
+    }
+    // La nouvelle version est déjà active (skipWaiting) : rechargement demandé.
+    safeReload();
+  }
+
+  function paintVersion() {
+    var el = byId('pwa-footer-version');
+    if (!el) return;
+    var v = (typeof VERSION !== 'undefined') ? VERSION : '8.2.2';
+    el.textContent = 'Version ' + v;
+  }
+
+  function removeInstallButton() {
+    var b = byId(INSTALL_ID);
+    if (b && b.parentNode) b.parentNode.removeChild(b);
+  }
+
+  function onInstallClick() {
+    if (deferredPrompt) {
+      deferredPrompt.prompt();
+      var p = deferredPrompt;
+      deferredPrompt = null;
+      try { p.userChoice.then(function () { removeInstallButton(); }); } catch (e) { removeInstallButton(); }
+      return;
+    }
+    // Firefox / Safari / navigateur sans beforeinstallprompt : aide seulement.
+    var msg = "Pour installer l'application :\n"
+      + "• Android (Chrome / Edge / Opera / Samsung / Brave) : menu ⋮ → « Installer l'application ».\n"
+      + "• iPhone / iPad (Safari) : bouton Partager → « Sur l'écran d'accueil ».\n"
+      + "• Firefox : menu ⋮ → « Ajouter à l'écran d'accueil ».";
+    try {
+      if (typeof appAlert === 'function') appAlert(msg, '📲 Installation');
+      else alert(msg);
+    } catch (e) {}
+  }
+
+  function buildInstallButton() {
+    if (isStandalone() || byId(INSTALL_ID)) return;
+    var btn = document.createElement('button');
+    btn.id = INSTALL_ID;
+    btn.type = 'button';
+    btn.className = 'pwa-install-btn';
+    btn.textContent = "Installer l'application";
+    btn.addEventListener('click', onInstallClick);
+    document.body.appendChild(btn);
+  }
+
+  function registerPwa() {
+    if (!('serviceWorker' in navigator)) return;
+    if (!/^https?:$/.test(location.protocol)) return;
+
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).then(function (reg) {
+      swRegistration = reg;
+      logSafe('Service Worker enregistré (scope ./)');
+
+      if (reg.waiting && navigator.serviceWorker.controller) showBanner();
+
+      reg.addEventListener('updatefound', function () {
+        var nw = reg.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', function () {
+          if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+            logSafe('Nouvelle version disponible — en attente');
+            showBanner();
+          }
+        });
+      });
+
+      reg.update().catch(function () {});
+    }).catch(function (e) {
+      logSafe('Service Worker: ' + (e && e.message || e));
+    });
+
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      // Première installation : on ne recharge pas automatiquement.
+      if (!hadController) { hadController = true; return; }
+      if (!userRequestedUpdate) { showBanner(); return; }
+      safeReload();
+    });
+
+    // Vérification toutes les 60 secondes.
+    setInterval(function () {
+      if (swRegistration) swRegistration.update().catch(function () {});
+    }, 60000);
+
+    // Vérification au retour de veille / onglet actif.
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && swRegistration) swRegistration.update().catch(function () {});
+    });
+    window.addEventListener('online', function () {
+      if (swRegistration) swRegistration.update().catch(function () {});
+    });
+  }
+
+  function wireUi() {
+    paintVersion();
+    buildInstallButton();
+
+    var banner = byId(BANNER_ID);
+    if (banner) {
+      banner.addEventListener('click', requestUpdate);
+      banner.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); requestUpdate(); }
+      });
+    }
+
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      deferredPrompt = e;
+      buildInstallButton();
+    });
+
+    window.addEventListener('appinstalled', function () {
+      deferredPrompt = null;
+      removeInstallButton();
+      hideBanner();
+      logSafe('Application installée');
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wireUi);
+  } else {
+    wireUi();
+  }
+  registerPwa();
+})();
 </script>
 </body>
 </html>
